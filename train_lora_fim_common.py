@@ -32,6 +32,7 @@ EXT = (".c", ".h", ".go", ".py", ".vue", ".sql", ".js", ".ts", ".html", ".cpp", 
 # UltraData-Stack-v3-L2 is stack-v3-train filtered to ~20% of files and has one split per
 # language, so only the splits whose files can pass EXT are worth streaming. The weights are
 # how much of each language we actually write, not the corpus shares (go is 1.65% there)
+DATASET = "openbmb/UltraData-Stack-v3-L2"
 SPLITS = (("python", 0.225), ("javascript", 0.225), ("cpp", 0.225), ("go", 0.225), ("rust", 0.10))
 
 LR_PEAK = float(os.environ.get("LR_PEAK", LR_PEAK_DEFAULT))
@@ -202,9 +203,8 @@ def codeStream():
     # languages have to be interleaved by hand; within a language files still arrive repo by
     # repo, so shuffle within a buffer to break up similar runs
     names, probs = zip(*SPLITS)
-    ds = interleave_datasets([load_dataset("openbmb/UltraData-Stack-v3-L2", split=s, streaming=True,
-                                           token=HF_TOKEN) for s in names],
-                             probabilities=probs, seed=0)
+    ds = interleave_datasets([load_dataset(DATASET, split=s, streaming=True, token=HF_TOKEN)
+                              for s in names], probabilities=probs, seed=0)
     buf = []
     for f in ds:
         code = f["content"]
@@ -252,7 +252,8 @@ def train(profile):
     runId = os.environ.get("WANDB_RUN_ID")
     stepBase = int(os.environ.get("STEP_OFFSET", 0))
     wb.init(project=profile["wandbProject"], id=runId, resume="allow" if runId else None,
-            config={"trainable_params": TRAINABLE_PARAMS, "adapter_mib": round(TRAINABLE_BYTES / 2 ** 20, 1)})
+            config={"trainable_params": TRAINABLE_PARAMS, "adapter_mib": round(TRAINABLE_BYTES / 2 ** 20, 1),
+                    "dataset": DATASET, "dataset_splits": dict(SPLITS), "dataset_ext": list(EXT)})
     saveDir = profile["saveDir"]
     print("Starting training...")
     valid = loadValid()

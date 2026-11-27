@@ -225,6 +225,60 @@ are inert without an adapter; C→D that the adapter is the entire effect. Paire
 E vs A on the same holes: mean +0.89, 119 wins / 66 losses, sign test p≈1e-4.
 The deployed setup is E.
 
+## Ornith MTP (multi-token prediction)
+
+Ornith ships a one-layer MTP head: 15 tensors, 243,290,624 params, 464 MiB BF16,
+all in `model-00004-of-00004.safetensors`. It has no `lm_head` of its own and
+reuses the main one, so it adds no vocabulary matrix. The GGUF keeps it as
+`blk.32` (`qwen35.nextn_predict_layers = 1`); the rename is mechanical:
+`mtp.fc` → `nextn.eh_proj`, `mtp.pre_fc_norm_embedding` → `nextn.enorm`,
+`mtp.pre_fc_norm_hidden` → `nextn.hnorm`, `mtp.norm` → `nextn.shared_head_norm`.
+
+Serve it with:
+
+```
+--spec-type draft-mtp --spec-draft-n-max 2
+```
+
+Measured on Q5_K_M / 3090 / `-c 32768`, 400-token reply, temp 0.7:
+
+| model | no spec | MTP n=2 | gain | draft acceptance |
+|---|---|---|---|---|
+| base | 96.4 t/s | 137.0 t/s | 1.42x | 70.2% |
+| + FIM LoRA | 78.4 t/s | 119.5 t/s | 1.52x | 71.6-76.5% |
+
+`n-max 3` is slower than 2 (130.1 t/s base) — the same optimum as the 27B. The
+FIM LoRA costs 19% decode throughput on its own (96.4 → 78.4), so LoRA + MTP at
+119.5 t/s is still 24% faster than the base model without an adapter.
+
+### Effect on FIM quality
+
+440 identical holes, paired, LoRA on both arms:
+
+| | no MTP | MTP |
+|---|---|---|
+| exact match | 15.68% | 16.59% |
+| similarity (char) | 0.5651 | 0.5608 |
+| per hole | — | 39 better / 39 worse / 362 tie |
+| median latency | 957 ms | 951 ms |
+
+Similarity delta is -0.0044 (95% CI -0.0111 .. +0.0023), so nothing measurable
+either way. FIM latency does not improve because `/infill` is prefill-bound: the
+decoder only runs for the few tokens of the hole, and MTP only accelerates
+decoding.
+
+Greedy output is not bit-identical with MTP (LoRA similarity 0.72, shared prefix
+289 chars; base 0.20 / 91 chars), and the servers are deterministic on repeat, so
+this is a real numerical effect rather than sampling noise: speculative
+verification evaluates n+1 tokens in one batched forward, whose reductions happen
+in a different order than token-at-a-time decode, which flips near-tied argmax
+choices. It changes wording, not quality.
+
+Use MTP for chat and long generation, not for FIM. The extra layer adds a ninth
+full-attention KV cache: ~0.07 GiB at `-c 32768`, ~0.53 GiB at `-c 262144` (q8_0),
+which can OOM a 12 GB card. Do not add `mtp.layers.0.*` to the LoRA targets — it
+buys nothing measurable and adds ~0.48 GB to the adapter.
+
 ## Building and deploying a GGUF
 
 ```bash

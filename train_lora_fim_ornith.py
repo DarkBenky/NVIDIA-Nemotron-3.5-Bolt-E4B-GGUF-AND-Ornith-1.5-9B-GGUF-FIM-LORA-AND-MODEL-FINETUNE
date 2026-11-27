@@ -17,5 +17,7 @@ if __name__ == "__main__":
         "offloadEmbed": True,   # embed_tokens -> 3060 frees 1.89 GiB here
         "minFreeGiB": 20,
         "wandbProject": "ornith-fim-lora",
-        "saveDir": "out/lora-ornith",
+        # v1 (out/lora-ornith, frozen copy at out/lora-ornith-v1) was trained on stack-v3-train.
+        # v2 warm-starts from it on UltraData-Stack-v3-L2 and never writes into v1.
+        "saveDir": "out/lora-ornith-v2",
     })
