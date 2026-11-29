@@ -4,6 +4,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import math, random, torch
 from datasets import interleave_datasets, load_dataset
 from peft import LoraConfig, PeftModel, get_peft_model
+from pyarrow.dataset import ParquetFragmentScanOptions
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoTokenizer
 from env import (HF_TOKEN, ACCUM as ACCUM_DEFAULT, CLIP as CLIP_DEFAULT,
@@ -20,13 +21,19 @@ FIM_MIN = 256
 # real /infill fills a median of 2 tokens, but FIM training standard (SantaCoder/BigCode) splits
 # documents with uniformly random cut points, giving ~1200-token spans. Mix both: short inserts
 # for autocomplete, random spans so suffix attention is actually exercised
-FIM_HOLE_SHORT = 0.50    # share landing in 2-16 tokens
-FIM_HOLE_MED = 0.25      # share landing in 17-256 tokens; the rest is a standard random span
+FIM_HOLE_SHORT = 0.50    # short bucket: 1-16 tokens
+FIM_HOLE_MED = 0.25      # medium bucket: 17-256 tokens; the rest is a standard random span
+# `lo` below always leaves a >=64-token suffix, so short suffixes were never trained on. Captures
+# say "\n\n" is 75.4% of requests (1 token); the vscode client appends "\n" unconditionally so it
+# cannot send an empty one, but the router serves /infill openly and a direct caller can, which
+# would leave [SUF] adjacent to [MID] - so that transition gets a small share anyway
+FIM_SUFFIX_SHORT = 0.28
 ACCUM = int(os.environ.get("ACCUM", ACCUM_DEFAULT))
-SHUFFLE = 256
+SHUFFLE = 2000
 SAVE_EVERY = 200
 VALID_DIR = "/home/user/Desktop/fimTester/testcorpus"
 VAL_SAMPLES = 160
+VAL_SHORT_SAMPLES = 48
 VAL_EVERY = ACCUM * 25
 EXT = (".c", ".h", ".go", ".py", ".vue", ".sql", ".js", ".ts", ".html", ".cpp", ".rs")
 # UltraData-Stack-v3-L2 is stack-v3-train filtered to ~20% of files and has one split per
@@ -82,6 +89,10 @@ def setup(profile):
     cap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
 
     PRE_ID, SUF_ID, MID_ID = (tok.convert_tokens_to_ids(x) for x in profile["fimTokens"])
+    # a tokenizer swap would otherwise train a whole run against unk or a duplicate id
+    assert len({PRE_ID, SUF_ID, MID_ID}) == 3, f"FIM tokens are not distinct: {(PRE_ID, SUF_ID, MID_ID)}"
+    for tid, name in zip((PRE_ID, SUF_ID, MID_ID), profile["fimTokens"]):
+        assert tok.decode([tid]) == name, f"{name} -> id {tid} decodes to {tok.decode([tid])!r}"
     # Qwen3.5 has no BOS token, Gemma4 does, so the label mask length follows the tokenizer
     HEAD_IDS = [i for i in (tok.bos_token_id, PRE_ID) if i is not None]
 
@@ -163,10 +174,17 @@ def loadValid():
                 sf = tok("\n".join(lines[start + span:]), add_special_tokens=False)["input_ids"]
                 if not md or len(pf) < 8 or len(sf) < 4:
                     continue
+                ids = HEAD_IDS + pf + [SUF_ID] + sf + [MID_ID] + md + [tok.eos_token_id]
                 labels = [-100] * (len(HEAD_IDS) + 2 + len(pf) + len(sf)) + md + [tok.eos_token_id]
-                samples.append((HEAD_IDS + pf + [SUF_ID] + sf + [MID_ID] + md + [tok.eos_token_id], labels))
+                samples.append((ids, labels, len(HEAD_IDS) + len(pf) + 1, len(sf)))
     random.Random(0).shuffle(samples)
-    return samples[:VAL_SAMPLES]
+    valid = [(ids, labels) for ids, labels, _, _ in samples[:VAL_SAMPLES]]
+    validShort = []
+    for index, (ids, labels, suffixStart, suffixLen) in enumerate(samples[:min(VAL_SHORT_SAMPLES, VAL_SAMPLES)]):
+        keepEnd = suffixStart + index % 4
+        suffixEnd = suffixStart + suffixLen
+        validShort.append((ids[:keepEnd] + ids[suffixEnd:], labels[:keepEnd] + labels[suffixEnd:]))
+    return valid, validShort
 
 @torch.no_grad()
 def validStep(valid):
@@ -198,13 +216,19 @@ def validStep(valid):
     return {"val_loss": loss / max(count, 1), "val_acc": 100 * hit / max(count, 1),
             "val_em": 100 * exact / n, "val_eos_p": eosP / n}
 
-def codeStream():
+def codeStream(seed):
     # this dataset has one row per file (not per repo) and one split per language, so the
     # languages have to be interleaved by hand; within a language files still arrive repo by
     # repo, so shuffle within a buffer to break up similar runs
     names, probs = zip(*SPLITS)
-    ds = interleave_datasets([load_dataset(DATASET, split=s, streaming=True, token=HF_TOKEN)
-                              for s in names], probabilities=probs, seed=0)
+    scanOptions = ParquetFragmentScanOptions(pre_buffer=False, use_buffered_stream=True)
+    ds = interleave_datasets([
+        load_dataset(DATASET, split=name, streaming=True, token=HF_TOKEN,
+                     batch_size=128, columns=["relative_path", "content"],
+                     fragment_scan_options=scanOptions)
+        for name in names
+    ], probabilities=probs, seed=seed)
+    rng = random.Random(seed)
     buf = []
     for f in ds:
         code = f["content"]
@@ -213,10 +237,12 @@ def codeStream():
         ids = tok(code, add_special_tokens=False)["input_ids"]
         if len(ids) < FIM_MIN:
             continue
-        buf.append(ids[:2 * FIM_NEED])
+        # whole file: capping at 2*FIM_NEED hid everything past token 8182, so the tail of
+        # every large file was never sampled. makeFim() picks the window across all of it
+        buf.append(ids)
         if len(buf) >= SHUFFLE:
-            yield buf.pop(random.randrange(len(buf)))
-    random.shuffle(buf)
+            yield buf.pop(rng.randrange(len(buf)))
+    rng.shuffle(buf)
     yield from buf
 
 def makeFim(ids):
@@ -225,15 +251,20 @@ def makeFim(ids):
     w = ids[start:start + wlen]
     u = random.random()
     if u < FIM_HOLE_SHORT:
-        hole = int(2 ** random.uniform(1, 4))
+        hole = min(16, int(2 ** random.uniform(0, math.log2(17))))
     elif u < FIM_HOLE_SHORT + FIM_HOLE_MED:
-        hole = int(2 ** random.uniform(math.log2(17), 8))
+        hole = min(256, max(17, int(2 ** random.uniform(math.log2(17), math.log2(257)))))
     else:
         a, b = sorted(random.sample(range(wlen), 2))
         hole = b - a
     lo = min(64, wlen // 4)
     hole = min(hole, wlen - 2 * lo)
-    cut = random.randint(lo, wlen - hole - lo)
+    # production mostly sends a 1-token suffix ("\n\n"), so set the suffix length directly on
+    # part of the samples instead of letting `lo` floor it at 64 tokens on every one. 0 appears
+    # 1 in 7 here (~4% overall) only so a direct /infill caller that sends "" is still covered
+    tail = (random.choice((0, 1, 1, 1, 2, 2, 3)) if random.random() < FIM_SUFFIX_SHORT
+            else random.randint(lo, wlen - hole - lo))
+    cut = wlen - hole - tail
     pf, mid, sf = w[:cut], w[cut:cut + hole], w[cut + hole:]
     out = HEAD_IDS + pf + [SUF_ID] + sf + [MID_ID] + mid + [tok.eos_token_id]
     labels = [-100] * (len(HEAD_IDS) + 2 + len(pf) + len(sf)) + mid + [tok.eos_token_id]
@@ -248,19 +279,27 @@ def trainStep(ids, labels):
     return loss.item(), correct, tokens, exact
 
 def train(profile):
+    # before setup() so the LoRA init is reproducible too; the sample stream is otherwise
+    # unseedable and two runs of the same config cannot be compared
+    seed = int(os.environ.get("SEED", 0))
+    random.seed(seed)
+    torch.manual_seed(seed)
     setup(profile)
     runId = os.environ.get("WANDB_RUN_ID")
     stepBase = int(os.environ.get("STEP_OFFSET", 0))
     wb.init(project=profile["wandbProject"], id=runId, resume="allow" if runId else None,
             config={"trainable_params": TRAINABLE_PARAMS, "adapter_mib": round(TRAINABLE_BYTES / 2 ** 20, 1),
-                    "dataset": DATASET, "dataset_splits": dict(SPLITS), "dataset_ext": list(EXT)})
+                    "dataset": DATASET, "dataset_splits": dict(SPLITS), "dataset_ext": list(EXT),
+                    "seed": seed, "lr_peak": LR_PEAK, "lr_tail": LR_TAIL, "accum": ACCUM,
+                    "fim_len": FIM_LEN, "fim_suffix_short": FIM_SUFFIX_SHORT, "shuffle": SHUFFLE,
+                    "resume_lora": os.environ.get("RESUME_LORA")})
     saveDir = profile["saveDir"]
     print("Starting training...")
-    valid = loadValid()
-    print(f"validation set: {len(valid)} held-out holes")
+    valid, validShort = loadValid()
+    print(f"validation set: {len(valid)} held-out holes, {len(validShort)} short-suffix variants")
     lossSum, correctSum, tokenSum, emSum = 0.0, 0, 0, 0
     holeBuf = []
-    for step, doc in enumerate(codeStream()):
+    for step, doc in enumerate(codeStream(seed)):
         ids, labels, hole = makeFim(doc)
         holeBuf.append(hole)
         loss, correct, nTok, exact = trainStep(ids, labels)
@@ -286,6 +325,10 @@ def train(profile):
                     "hole_ge64_pct": 100 * sum(1 for h in hs if h >= 64) / len(hs)}, step=stepBase + step + 1)
             if (step + 1) % VAL_EVERY == 0:
                 v = validStep(valid)
+                if validShort:
+                    v.update({f"val_short_{key.removeprefix('val_')}": value
+                              for key, value in validStep(validShort).items()})
+                    print(f"  short-suffix val loss {v['val_short_loss']:.4f}, em {v['val_short_em']:.1f}%")
                 wb.log(v, step=stepBase + step + 1)
                 print(f"  val loss {v['val_loss']:.4f}, acc {v['val_acc']:.2f}%, em {v['val_em']:.1f}%, p_eos {v['val_eos_p']:.3f}")
             if LR_TAIL > 0 and sched.last_epoch >= 50 + LR_TAIL:

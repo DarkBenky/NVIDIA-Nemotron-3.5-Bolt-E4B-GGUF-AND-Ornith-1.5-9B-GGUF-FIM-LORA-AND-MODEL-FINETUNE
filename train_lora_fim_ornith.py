@@ -19,5 +19,6 @@ if __name__ == "__main__":
         "wandbProject": "ornith-fim-lora",
         # v1 (out/lora-ornith, frozen copy at out/lora-ornith-v1) was trained on stack-v3-train.
         # v2 warm-starts from it on UltraData-Stack-v3-L2 and never writes into v1.
-        "saveDir": "out/lora-ornith-v2",
+        # v3 warm-starts from the frozen v2 adapter with the blank-suffix sampler in makeFim
+        "saveDir": "out/lora-ornith-v3",
     })
