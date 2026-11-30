@@ -10,7 +10,7 @@ with FIM capability) to the Hugging Face Hub. The adapter consists of:
 
 ## HF Token
 
-The Hugging Face token is stored in `env.py` (git-ignored, never commit it):
+The Hugging Face token is stored in `env.py`:
 
 ```python
 HF_TOKEN="hf_..."
