@@ -1,7 +1,7 @@
 # Tasks to be done
 
 - [x] Use this dataset instead of current: https://huggingface.co/datasets/openbmb/UltraData-Stack-v3-L2
-- [x] Test training small model for just FIM
+- [ ] Test training small model for just FIM
 
 ```python
 import torch
