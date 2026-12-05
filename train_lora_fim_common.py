@@ -30,7 +30,8 @@ FIM_HOLE_MED = 0.25      # medium bucket: 17-256 tokens; the rest is a standard 
 FIM_SUFFIX_SHORT = 0.28
 ACCUM = int(os.environ.get("ACCUM", ACCUM_DEFAULT))
 SHUFFLE = 2000
-SAVE_EVERY = 200
+# a full-FT checkpoint is ~6.4 GB, so the interval is env-tunable (SAVE_EVERY=1000 etc.)
+SAVE_EVERY = int(os.environ.get("SAVE_EVERY", 200))
 VALID_DIR = "/home/user/Desktop/fimTester/testcorpus"
 VAL_SAMPLES = 160
 VAL_SHORT_SAMPLES = 48
@@ -96,14 +97,28 @@ def setup(profile):
     # Qwen3.5 has no BOS token, Gemma4 does, so the label mask length follows the tokenizer
     HEAD_IDS = [i for i in (tok.bos_token_id, PRE_ID) if i is not None]
 
-    # llama.cpp only supports LoRA on linear layers, so no embeddings or lm_head
-    cfg = LoraConfig(
-        r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=0.0, task_type="CAUSAL_LM",
-        target_modules=r".*\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))",
-    )
-    peft = (PeftModel.from_pretrained(model, os.environ["RESUME_LORA"], is_trainable=True)
-            if os.environ.get("RESUME_LORA") else get_peft_model(model, cfg))
-    peft.print_trainable_parameters()
+    if profile.get("fullFinetune"):
+        # no adapter: peft is just an alias so the rest of the file needs no branches
+        if os.environ.get("RESUME_LORA"):
+            m = profile["autoClass"].from_pretrained(os.environ["RESUME_LORA"],
+                                                     dtype=torch.bfloat16, token=HF_TOKEN).cuda()
+            model.load_state_dict(m.state_dict(), strict=False)
+            del m
+        if profile.get("qat"):
+            from torchao.quantization import Int4WeightOnlyConfig, quantize_
+            from torchao.quantization.qat import QATConfig
+            quantize_(model, QATConfig(Int4WeightOnlyConfig(group_size=128), step="prepare"))
+        peft = model
+    else:
+        # llama.cpp only supports LoRA on linear layers, so no embeddings or lm_head
+        cfg = LoraConfig(
+            r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=0.0, task_type="CAUSAL_LM",
+            target_modules=r".*\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))",
+        )
+        peft = (PeftModel.from_pretrained(model, os.environ["RESUME_LORA"], is_trainable=True)
+                if os.environ.get("RESUME_LORA") else get_peft_model(model, cfg))
+    if hasattr(peft, "print_trainable_parameters"):
+        peft.print_trainable_parameters()
     peft.train()  # GradientCheckpointingLayer only checkpoints when self.training, and from_pretrained returns eval mode
 
     # embed_tokens is 1.89 GiB, frozen by PEFT, and read once per step as a table lookup, so parking
@@ -294,6 +309,16 @@ def train(profile):
                     "fim_len": FIM_LEN, "fim_suffix_short": FIM_SUFFIX_SHORT, "shuffle": SHUFFLE,
                     "resume_lora": os.environ.get("RESUME_LORA")})
     saveDir = profile["saveDir"]
+    # QAT fake-quant weights must be converted to real Int4 before they are written out;
+    # save_pretrained on a prepared-but-unconverted model would store the fake-quant tensors
+    def save():
+        if profile.get("qat"):
+            from torchao.quantization import Int4WeightOnlyConfig, quantize_
+            from torchao.quantization.qat import QATConfig
+            quantize_(model, QATConfig(Int4WeightOnlyConfig(group_size=128), step="convert"))
+        peft.save_pretrained(saveDir)
+        if profile.get("qat"):
+            quantize_(model, QATConfig(Int4WeightOnlyConfig(group_size=128), step="prepare"))
     print("Starting training...")
     valid, validShort = loadValid()
     print(f"validation set: {len(valid)} held-out holes, {len(validShort)} short-suffix variants")
@@ -332,12 +357,12 @@ def train(profile):
                 wb.log(v, step=stepBase + step + 1)
                 print(f"  val loss {v['val_loss']:.4f}, acc {v['val_acc']:.2f}%, em {v['val_em']:.1f}%, p_eos {v['val_eos_p']:.3f}")
             if LR_TAIL > 0 and sched.last_epoch >= 50 + LR_TAIL:
-                peft.save_pretrained(saveDir)
+                save()
                 print(f"LR tail finished at step {stepBase + step + 1}, stopping")
                 break
             lossSum, correctSum, tokenSum, emSum = 0.0, 0, 0, 0
             holeBuf = []
         if step % SAVE_EVERY == SAVE_EVERY - 1:
-            peft.save_pretrained(saveDir)
+            save()
 
     print("Training finished.")

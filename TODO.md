@@ -2,6 +2,7 @@
 
 - [x] Use this dataset instead of current: https://huggingface.co/datasets/openbmb/UltraData-Stack-v3-L2
 - [ ] Test training small model for just FIM
+- [ ] Add Int4 QAT to the full fine-tune (train_fim_small_model.py): torchao QATConfig prepare/convert already wired in train_lora_fim_common.py behind the `qat` profile flag; enable with `"qat": True`. Caveat to fix first: chunkLoss/validStep compute logits as h @ headW.T, bypassing the lm_head module, so the head would not be fake-quantized.
 
 ```python
 import torch
