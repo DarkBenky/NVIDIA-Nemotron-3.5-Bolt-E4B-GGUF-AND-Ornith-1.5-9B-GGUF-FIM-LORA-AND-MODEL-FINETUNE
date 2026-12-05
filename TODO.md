@@ -1,10 +1,9 @@
-# Tasks to be doen
+# Tasks to be done
 
-- [X] use this dataset instead of current ```https://huggingface.co/datasets/openbmb/UltraData-Stack-v3-L2```
+- [x] Use this dataset instead of current: https://huggingface.co/datasets/openbmb/UltraData-Stack-v3-L2
+- [x] Test training small model for just FIM
 
-- [X] test training small model for just FIM
-  
-  ```python
+```python
 import torch
 import os
 import bitsandbytes as bnb
@@ -39,12 +38,12 @@ optimizer = bnb.optim.AdamW8bit(model.parameters(), lr=1e-5)
 def get_sample(filepath, tokenizer, max_length=2048):
     with open(filepath, "r") as f:
         text = f.read()
-    
+
     tokens = tokenizer(text, return_tensors="pt").input_ids[0]
-    
+
     for i in range(0, len(tokens) - max_length, max_length):
-        chunk = tokens[i:i + max_length].unsqueeze(0) # Shape: (1, max_length)
-        yield chunk, chunk.clone() # input_ids, labels
+        chunk = tokens[i:i + max_length].unsqueeze(0)  # Shape: (1, max_length)
+        yield chunk, chunk.clone()  # input_ids, labels
 
 # 6. Manual Training Loop
 model.train()
@@ -56,21 +55,21 @@ for step in range(steps):
         input_ids, labels = next(sample_gen)
     except StopIteration:
         break
-    
+
     input_ids = input_ids.to("cuda")
     labels = labels.to("cuda")
-    
+
     optimizer.zero_grad()
-    
+
     outputs = model(input_ids=input_ids, labels=labels)
     loss = outputs.loss
-    
+
     loss.backward()
     optimizer.step()
-    
+
     print(f"Step {step + 1}/{steps} | Loss: {loss.item():.4f}")
 
 # 7. Convert to actual Int4
 quantize_(model, QATConfig(base_config, step="convert"))
 print("Converted to Int4 successfully.")
-  ```
+```
