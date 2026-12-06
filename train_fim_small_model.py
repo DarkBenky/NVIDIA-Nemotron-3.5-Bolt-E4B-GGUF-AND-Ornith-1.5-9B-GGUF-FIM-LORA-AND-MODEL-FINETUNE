@@ -4,17 +4,20 @@ os.environ.setdefault("HF_HOME", "/media/user/2TB/huggingface_cache")
 from transformers import AutoModelForCausalLM
 from train_lora_fim_common import train
 
-# Qwen2.5-3B ships the FIM tokens natively. Full fine-tune on the same data, sampler and
-# validation set as the ornith LoRA runs, so adapter-vs-full-FT is comparable.
-# Resume: RESUME_LORA=<checkpoint dir> + STEP_OFFSET
+# Coder-3B already knows FIM (the plain 3B never used the tokens in FIM positions), so the only
+# thing this run changes against the Ornith LoRA runs is adapter-vs-full-FT. lrPeak/lrTail pin
+# the full-FT schedule: env.py's 1e-4 is the LoRA value and wrecked the first attempt.
+# lrTail also ends the run: lrScale() breaks at 50 + lrTail = 2050 optimizer steps.
 if __name__ == "__main__":
     train({
-        "base": "Qwen/Qwen2.5-3B",
+        "base": "Qwen/Qwen2.5-Coder-3B-Instruct",
         "autoClass": AutoModelForCausalLM,
         "fimTokens": ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"),
         "dropTowers": (),
         "fullFinetune": True,
+        "lrPeak": 2e-5,
+        "lrTail": 2000,
         "minFreeGiB": 18,
         "wandbProject": "fim-small-fullft",
-        "saveDir": "/media/user/2TB/fullft-qwen25-3b",
+        "saveDir": "/media/user/2TB/fullft-coder3b",
     })

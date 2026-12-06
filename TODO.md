@@ -74,3 +74,5 @@ for step in range(steps):
 quantize_(model, QATConfig(base_config, step="convert"))
 print("Converted to Int4 successfully.")
 ```
+
+- [ ] prune model embedding based on distribution.json the tokes that are not used will be discarded

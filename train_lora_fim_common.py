@@ -1,7 +1,8 @@
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-import math, random, torch
+import json, math, random, torch
+from collections import Counter
 from datasets import interleave_datasets, load_dataset
 from peft import LoraConfig, PeftModel, get_peft_model
 from pyarrow.dataset import ParquetFragmentScanOptions
@@ -10,7 +11,7 @@ from transformers import AutoTokenizer
 from env import (HF_TOKEN, ACCUM as ACCUM_DEFAULT, CLIP as CLIP_DEFAULT,
                  LORA_ALPHA as LORA_ALPHA_DEFAULT, LORA_R as LORA_R_DEFAULT,
                  LR_PEAK as LR_PEAK_DEFAULT, LR_TAIL as LR_TAIL_DEFAULT,
-                 OPT_8BIT as OPT_8BIT_DEFAULT)
+                 OPT_8BIT as OPT_8BIT_DEFAULT, SAVE_EVERY as SAVE_EVERY_DEFAULT)
 import wandb as wb
 
 FIM_LEN = 4096
@@ -30,8 +31,8 @@ FIM_HOLE_MED = 0.25      # medium bucket: 17-256 tokens; the rest is a standard 
 FIM_SUFFIX_SHORT = 0.28
 ACCUM = int(os.environ.get("ACCUM", ACCUM_DEFAULT))
 SHUFFLE = 2000
-# a full-FT checkpoint is ~6.4 GB, so the interval is env-tunable (SAVE_EVERY=1000 etc.)
-SAVE_EVERY = int(os.environ.get("SAVE_EVERY", 200))
+# a full-FT checkpoint is ~6.4 GB, so the interval comes from env.py (SAVE_EVERY=... still overrides)
+SAVE_EVERY = int(os.environ.get("SAVE_EVERY", SAVE_EVERY_DEFAULT))
 VALID_DIR = "/home/user/Desktop/fimTester/testcorpus"
 VAL_SAMPLES = 160
 VAL_SHORT_SAMPLES = 48
@@ -55,6 +56,15 @@ params, opt, sched = [], None, None
 PRE_ID = SUF_ID = MID_ID = None
 HEAD_IDS = []
 TRAINABLE_PARAMS = TRAINABLE_BYTES = 0
+DIST_PATH = "distribution.json"
+tokenCounts = Counter()
+
+def dumpTokenDistribution():
+    # cumulative over the whole run; JSON object keys are strings, so ids come back as str.
+    # temp + rename so a kill mid-write cannot leave a truncated file
+    with open(DIST_PATH + ".tmp", "w") as f:
+        json.dump({"total": sum(tokenCounts.values()), "counts": dict(tokenCounts)}, f)
+    os.replace(DIST_PATH + ".tmp", DIST_PATH)
 
 def loadBase(profile):
     # .cuda() picks cuda:0, which without CUDA_DEVICE_ORDER is the fastest card (the 3090), not
@@ -78,7 +88,11 @@ def loadBase(profile):
 
 def setup(profile):
     global tok, model, backbone, headW, cap, peft, params, opt, sched, PRE_ID, SUF_ID, MID_ID, HEAD_IDS
-    global TRAINABLE_PARAMS, TRAINABLE_BYTES
+    global TRAINABLE_PARAMS, TRAINABLE_BYTES, LR_PEAK, LR_TAIL
+    # a profile may pin its own schedule: a full fine-tune needs ~10x smaller LR than a LoRA,
+    # and inheriting the LoRA value silently wrecks the run. Profile wins over env/env.py.
+    LR_PEAK = profile.get("lrPeak", LR_PEAK)
+    LR_TAIL = profile.get("lrTail", LR_TAIL)
     tok, model = loadBase(profile)
     model.config.get_text_config().use_cache = False
 
@@ -286,6 +300,7 @@ def makeFim(ids):
     return out, labels, hole
 
 def trainStep(ids, labels):
+    tokenCounts.update(ids)  # every token the model sees, including FIM markers and eos
     ids = torch.tensor([ids]).cuda()
     labels = torch.tensor(labels[1:] + [-100]).cuda()
     h = backbone(input_ids=ids).last_hidden_state[0]
@@ -348,6 +363,8 @@ def train(profile):
                     "hole_p90": hs[int(len(hs) * 0.9)],
                     "hole_le4_pct": 100 * sum(1 for h in hs if h <= 4) / len(hs),
                     "hole_ge64_pct": 100 * sum(1 for h in hs if h >= 64) / len(hs)}, step=stepBase + step + 1)
+            # every optimizer step so a kill loses at most ACCUM samples of distribution data
+            dumpTokenDistribution()
             if (step + 1) % VAL_EVERY == 0:
                 v = validStep(valid)
                 if validShort:
