@@ -1,5 +1,6 @@
 import os
 os.environ.setdefault("HF_HOME", "/media/user/2TB/huggingface_cache")
+os.environ.setdefault("DIST_PATH", "distribution-coder3b.json")
 
 from transformers import AutoModelForCausalLM
 from train_lora_fim_common import train
@@ -19,5 +20,6 @@ if __name__ == "__main__":
         "lrTail": 2000,
         "minFreeGiB": 18,
         "wandbProject": "fim-small-fullft",
+        "wandbName": "coder3b-fullft",
         "saveDir": "/media/user/2TB/fullft-coder3b",
     })

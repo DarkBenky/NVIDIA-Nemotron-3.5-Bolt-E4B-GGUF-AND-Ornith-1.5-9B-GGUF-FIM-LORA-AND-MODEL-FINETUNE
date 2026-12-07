@@ -56,15 +56,16 @@ params, opt, sched = [], None, None
 PRE_ID = SUF_ID = MID_ID = None
 HEAD_IDS = []
 TRAINABLE_PARAMS = TRAINABLE_BYTES = 0
-DIST_PATH = "distribution.json"
+DIST_PATH = os.environ.get("DIST_PATH", "distribution.json")
+DIST_TMP = f"distribution.{os.getpid()}.tmp"   # two runs in the same cwd must not share a temp file
 tokenCounts = Counter()
 
 def dumpTokenDistribution():
     # cumulative over the whole run; JSON object keys are strings, so ids come back as str.
     # temp + rename so a kill mid-write cannot leave a truncated file
-    with open(DIST_PATH + ".tmp", "w") as f:
+    with open(DIST_TMP, "w") as f:
         json.dump({"total": sum(tokenCounts.values()), "counts": dict(tokenCounts)}, f)
-    os.replace(DIST_PATH + ".tmp", DIST_PATH)
+    os.replace(DIST_TMP, DIST_PATH)
 
 def loadBase(profile):
     # .cuda() picks cuda:0, which without CUDA_DEVICE_ORDER is the fastest card (the 3090), not
@@ -90,9 +91,10 @@ def setup(profile):
     global tok, model, backbone, headW, cap, peft, params, opt, sched, PRE_ID, SUF_ID, MID_ID, HEAD_IDS
     global TRAINABLE_PARAMS, TRAINABLE_BYTES, LR_PEAK, LR_TAIL
     # a profile may pin its own schedule: a full fine-tune needs ~10x smaller LR than a LoRA,
-    # and inheriting the LoRA value silently wrecks the run. Profile wins over env/env.py.
-    LR_PEAK = profile.get("lrPeak", LR_PEAK)
-    LR_TAIL = profile.get("lrTail", LR_TAIL)
+    # and inheriting the LoRA value silently wrecks the run. Explicit env vars still win, since
+    # a resume needs a tail shortened by the steps already spent.
+    LR_PEAK = float(os.environ.get("LR_PEAK", profile.get("lrPeak", LR_PEAK)))
+    LR_TAIL = int(os.environ.get("LR_TAIL", profile.get("lrTail", LR_TAIL)))
     tok, model = loadBase(profile)
     model.config.get_text_config().use_cache = False
 
@@ -318,7 +320,9 @@ def train(profile):
     runId = os.environ.get("WANDB_RUN_ID")
     stepBase = int(os.environ.get("STEP_OFFSET", 0))
     wb.init(project=profile["wandbProject"], id=runId, resume="allow" if runId else None,
+            name=profile.get("wandbName"),
             config={"trainable_params": TRAINABLE_PARAMS, "adapter_mib": round(TRAINABLE_BYTES / 2 ** 20, 1),
+                    "base": profile["base"],
                     "dataset": DATASET, "dataset_splits": dict(SPLITS), "dataset_ext": list(EXT),
                     "seed": seed, "lr_peak": LR_PEAK, "lr_tail": LR_TAIL, "accum": ACCUM,
                     "fim_len": FIM_LEN, "fim_suffix_short": FIM_SUFFIX_SHORT, "shuffle": SHUFFLE,
