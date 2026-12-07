@@ -17,6 +17,7 @@ if __name__ == "__main__":
         "fimTokens": ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"),
         "dropTowers": (),
         "fullFinetune": True,
+        "saveBest": True,
         "lrPeak": 1e-5,
         "lrTail": 4000,
         "minFreeGiB": 5,

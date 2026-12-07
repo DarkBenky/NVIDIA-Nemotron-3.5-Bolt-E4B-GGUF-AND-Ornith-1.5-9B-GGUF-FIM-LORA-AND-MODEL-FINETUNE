@@ -328,14 +328,22 @@ def train(profile):
                     "fim_len": FIM_LEN, "fim_suffix_short": FIM_SUFFIX_SHORT, "shuffle": SHUFFLE,
                     "resume_lora": os.environ.get("RESUME_LORA")})
     saveDir = profile["saveDir"]
+    # saveDir is overwritten on every SAVE_EVERY, so the best-val weights are lost: keep a second
+    # copy that is only written when val_loss improves. ~6.4 GB for a 3B, 1 GB for a 0.5B
+    bestVal, lastVal = float("inf"), None
     # QAT fake-quant weights must be converted to real Int4 before they are written out;
     # save_pretrained on a prepared-but-unconverted model would store the fake-quant tensors
     def save():
+        nonlocal bestVal
         if profile.get("qat"):
             from torchao.quantization import Int4WeightOnlyConfig, quantize_
             from torchao.quantization.qat import QATConfig
             quantize_(model, QATConfig(Int4WeightOnlyConfig(group_size=128), step="convert"))
         peft.save_pretrained(saveDir)
+        if profile.get("saveBest") and lastVal is not None and lastVal < bestVal:
+            bestVal = lastVal
+            peft.save_pretrained(saveDir + "-best")
+            print(f"  new best val {bestVal:.4f} -> {saveDir}-best")
         if profile.get("qat"):
             quantize_(model, QATConfig(Int4WeightOnlyConfig(group_size=128), step="prepare"))
     print("Starting training...")
@@ -371,6 +379,7 @@ def train(profile):
             dumpTokenDistribution()
             if (step + 1) % VAL_EVERY == 0:
                 v = validStep(valid)
+                lastVal = v["val_loss"]
                 if validShort:
                     v.update({f"val_short_{key.removeprefix('val_')}": value
                               for key, value in validStep(validShort).items()})
