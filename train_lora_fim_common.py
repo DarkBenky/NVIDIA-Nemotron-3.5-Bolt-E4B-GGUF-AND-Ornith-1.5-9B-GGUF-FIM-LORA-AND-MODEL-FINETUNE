@@ -1,7 +1,7 @@
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-import json, math, random, torch
+import json, math, random, sys, torch
 from collections import Counter
 from datasets import interleave_datasets, load_dataset
 from peft import LoraConfig, PeftModel, get_peft_model
@@ -36,7 +36,12 @@ SAVE_EVERY = int(os.environ.get("SAVE_EVERY", SAVE_EVERY_DEFAULT))
 VALID_DIR = "/home/user/Desktop/fimTester/testcorpus"
 VAL_SAMPLES = 160
 VAL_SHORT_SAMPLES = 48
-VAL_EVERY = ACCUM * 25
+# must be a multiple of ACCUM: the check runs inside the `(step+1) % ACCUM == 0` block
+VAL_EVERY = int(os.environ.get("VAL_EVERY", ACCUM * 63))
+# real validation reuses the benchmark's pinned holes; generation costs seconds, so eval less often
+VAL_BENCH_PATH = "/media/user/2TB/fullft_440_resolved.json"
+VAL_BENCH_SAMPLES = int(os.environ.get("VAL_BENCH_SAMPLES", 64))
+VAL_WANDB_PROJECT = os.environ.get("VAL_WANDB_PROJECT", "fim-fullft-realval")
 EXT = (".c", ".h", ".go", ".py", ".vue", ".sql", ".js", ".ts", ".html", ".cpp", ".rs")
 # UltraData-Stack-v3-L2 is stack-v3-train filtered to ~20% of files and has one split per
 # language, so only the splits whose files can pass EXT are worth streaming. The weights are
@@ -248,6 +253,52 @@ def validStep(valid):
     return {"val_loss": loss / max(count, 1), "val_acc": 100 * hit / max(count, 1),
             "val_em": 100 * exact / n, "val_eos_p": eosP / n}
 
+def loadBenchHoles():
+    # same pinned holes the 440-case benchmark uses, so val numbers are comparable to the CSV.
+    # the file is ordered by language, so take a proportional sample instead of the first N
+    sys.path.insert(0, "/home/user/Desktop/fimTester")
+    from runner import rebuild_holes
+    holes = rebuild_holes(json.load(open(VAL_BENCH_PATH)))
+    byLang = {}
+    for h in holes:
+        byLang.setdefault(h.language, []).append(h)
+    out = []
+    for lang, group in byLang.items():
+        n = max(1, round(VAL_BENCH_SAMPLES * len(group) / len(holes)))
+        out.extend(random.Random(0).sample(group, min(n, len(group))))
+    return out
+
+@torch.no_grad()
+def benchValidStep(holes):
+    # greedy generation through the real FIM prompt format; no judge call, only free metrics
+    from metrics import exact_match, normalize, postprocess, similarity
+    from spans import trim_context
+    wasTraining = backbone.training
+    backbone.eval()
+    # generate() builds its own KV cache; the training graph holds most of the 3060 already
+    torch.cuda.empty_cache()
+    em = sim = simt = 0.0
+    for hole in holes:
+        # the benchmark caps context at max_context_size - max_tokens; do the same or a 700k-char
+        # hole will OOM the 3060 during generate()
+        prefix, suffix, _ = trim_context(hole.prefix, hole.suffix, 32768 - 128)
+        pf = tok(prefix, add_special_tokens=False)["input_ids"]
+        sf = tok(suffix, add_special_tokens=False)["input_ids"]
+        ids = [PRE_ID] + pf + [SUF_ID] + sf + [MID_ID]
+        out = model.generate(input_ids=torch.tensor([ids]).cuda(), max_new_tokens=64,
+                             do_sample=False, pad_token_id=tok.eos_token_id)
+        raw = tok.decode(out[0][len(ids):].tolist())
+        norm = postprocess(raw, hole.language, hole.indent)
+        gold = normalize(hole.removed_text)
+        em += exact_match(norm, gold)
+        c, t = similarity(norm, gold)
+        sim += c
+        simt += t
+    backbone.train(wasTraining)
+    torch.cuda.empty_cache()
+    n = max(len(holes), 1)
+    return {"rv_em": 100 * em / n, "rv_sim": sim / n, "rv_simt": simt / n}
+
 def codeStream(seed):
     # this dataset has one row per file (not per repo) and one split per language, so the
     # languages have to be interleaved by hand; within a language files still arrive repo by
@@ -347,9 +398,19 @@ def train(profile):
             print(f"  new best val {bestVal:.4f} -> {saveDir}-best")
         if profile.get("qat"):
             quantize_(model, QATConfig(Int4WeightOnlyConfig(group_size=128), step="prepare"))
+    realVal = profile.get("realVal", False)
+    rvWb = None
+    if realVal:
+        # separate project so these curves do not mix with the old val_loss runs
+        rvWb = wb.init(project=VAL_WANDB_PROJECT, name=profile.get("wandbName"),
+                       config={"base": profile["base"], "lr_peak": LR_PEAK, "lr_tail": LR_TAIL,
+                               "val_samples": VAL_BENCH_SAMPLES, "seed": seed}, reinit=True)
+        benchHoles = loadBenchHoles()
+        print(f"real validation: {len(benchHoles)} benchmark holes -> {VAL_WANDB_PROJECT}")
     print("Starting training...")
-    valid, validShort = loadValid()
-    print(f"validation set: {len(valid)} held-out holes, {len(validShort)} short-suffix variants")
+    valid, validShort = (None, None) if realVal else loadValid()
+    if not realVal:
+        print(f"validation set: {len(valid)} held-out holes, {len(validShort)} short-suffix variants")
     lossSum, correctSum, tokenSum, emSum = 0.0, 0, 0, 0
     holeBuf = []
     for step, doc in enumerate(codeStream(seed)):
@@ -379,14 +440,20 @@ def train(profile):
             # every optimizer step so a kill loses at most ACCUM samples of distribution data
             dumpTokenDistribution()
             if (step + 1) % VAL_EVERY == 0:
-                v = validStep(valid)
-                lastVal = v["val_loss"]
-                if validShort:
-                    v.update({f"val_short_{key.removeprefix('val_')}": value
-                              for key, value in validStep(validShort).items()})
-                    print(f"  short-suffix val loss {v['val_short_loss']:.4f}, em {v['val_short_em']:.1f}%")
-                wb.log(v, step=stepBase + step + 1)
-                print(f"  val loss {v['val_loss']:.4f}, acc {v['val_acc']:.2f}%, em {v['val_em']:.1f}%, p_eos {v['val_eos_p']:.3f}")
+                if realVal:
+                    v = benchValidStep(benchHoles)
+                    lastVal = -v["rv_em"]   # lower is better, so saveBest tracks the best EM
+                    rvWb.log(v, step=stepBase + step + 1)
+                    print(f"  real val em {v['rv_em']:.2f}%, sim {v['rv_sim']:.4f}")
+                else:
+                    v = validStep(valid)
+                    lastVal = v["val_loss"]
+                    if validShort:
+                        v.update({f"val_short_{key.removeprefix('val_')}": value
+                                  for key, value in validStep(validShort).items()})
+                        print(f"  short-suffix val loss {v['val_short_loss']:.4f}, em {v['val_short_em']:.1f}%")
+                    wb.log(v, step=stepBase + step + 1)
+                    print(f"  val loss {v['val_loss']:.4f}, acc {v['val_acc']:.2f}%, em {v['val_em']:.1f}%, p_eos {v['val_eos_p']:.3f}")
             if LR_TAIL > 0 and sched.last_epoch >= 50 + LR_TAIL:
                 save()
                 print(f"LR tail finished at step {stepBase + step + 1}, stopping")
@@ -396,4 +463,6 @@ def train(profile):
         if step % SAVE_EVERY == SAVE_EVERY - 1:
             save()
 
+    if rvWb is not None:
+        rvWb.finish()
     print("Training finished.")

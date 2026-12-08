@@ -17,6 +17,7 @@ if __name__ == "__main__":
         "dropTowers": (),
         "fullFinetune": True,
         "saveBest": True,
+        "realVal": True,
         "lrPeak": 2e-5,
         "lrTail": 2000,
         "minFreeGiB": 18,

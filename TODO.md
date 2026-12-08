@@ -76,8 +76,8 @@ print("Converted to Int4 successfully.")
 ```
 
 - [ ] prune model embedding based on distribution.json the tokes that are not used will be discarded
-- [ ] replace this problematic validation with real valuation we use to eval model because this one is problematic
-    - [ ] save this runs in diffrent wandb project
-    - [ ] do not use judge in validation to reduce cost
+- [x] replace this problematic validation with real valuation we use to eval model because this one is problematic
+    - [x] save this runs in diffrent wandb project
+    - [x] do not use judge in validation to reduce cost
 - [ ] after training store table of last hidden state => next correct token
     - [ ] try first fine tuned ration if we can see improvement we should add small block that will decide the ration of the model prediction and table value
