@@ -152,11 +152,12 @@ def setup(profile):
     TRAINABLE_PARAMS = sum(p.numel() for p in params)
     TRAINABLE_BYTES = sum(p.numel() * p.element_size() for p in params)
     # the two FP32 Adam moments are 1.74 GiB for this adapter; 8-bit cuts them to 0.43 GiB
+    weightDecay = float(os.environ.get("WEIGHT_DECAY", profile.get("weightDecay", 0.0)))
     if OPT_8BIT:
         import bitsandbytes as bnb
-        opt = bnb.optim.Adam8bit(params, lr=LR_PEAK)
+        opt = bnb.optim.Adam8bit(params, lr=LR_PEAK, weight_decay=weightDecay)
     else:
-        opt = torch.optim.AdamW(params, lr=LR_PEAK, weight_decay=0.0)
+        opt = torch.optim.AdamW(params, lr=LR_PEAK, weight_decay=weightDecay)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lrScale)
 
 def lrScale(s):
@@ -327,7 +328,7 @@ def train(profile):
                     "seed": seed, "lr_peak": LR_PEAK, "lr_tail": LR_TAIL, "accum": ACCUM,
                     "fim_len": FIM_LEN, "fim_suffix_short": FIM_SUFFIX_SHORT, "shuffle": SHUFFLE,
                     "resume_lora": os.environ.get("RESUME_LORA")})
-    saveDir = profile["saveDir"]
+    saveDir = os.environ.get("SAVE_DIR", profile["saveDir"])
     # saveDir is overwritten on every SAVE_EVERY, so the best-val weights are lost: keep a second
     # copy that is only written when val_loss improves. ~6.4 GB for a 3B, 1 GB for a 0.5B
     bestVal, lastVal = float("inf"), None
