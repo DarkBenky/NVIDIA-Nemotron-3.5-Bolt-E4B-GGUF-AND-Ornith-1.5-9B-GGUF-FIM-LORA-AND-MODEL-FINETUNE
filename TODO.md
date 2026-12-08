@@ -76,3 +76,6 @@ print("Converted to Int4 successfully.")
 ```
 
 - [ ] prune model embedding based on distribution.json the tokes that are not used will be discarded
+- [ ] replace this problematic validation with real valuation we use to eval model because this one is problematic
+    - [ ] save this runs in diffrent wandb project
+    - [ ] do not use judge in validation to reduce cost
