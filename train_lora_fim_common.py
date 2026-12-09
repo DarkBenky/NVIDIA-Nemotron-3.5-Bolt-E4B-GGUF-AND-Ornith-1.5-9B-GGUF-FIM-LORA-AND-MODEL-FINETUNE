@@ -256,7 +256,7 @@ def validStep(valid):
 def loadBenchHoles():
     # same pinned holes the 440-case benchmark uses, so val numbers are comparable to the CSV.
     # the file is ordered by language, so take a proportional sample instead of the first N
-    sys.path.insert(0, "/home/user/Desktop/fimTester")
+    sys.path.insert(0, "/home/user/Desktop/fimTester/suite")
     from runner import rebuild_holes
     holes = rebuild_holes(json.load(open(VAL_BENCH_PATH)))
     byLang = {}
