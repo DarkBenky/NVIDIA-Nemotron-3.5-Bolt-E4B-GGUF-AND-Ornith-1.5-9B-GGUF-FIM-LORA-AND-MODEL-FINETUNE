@@ -82,5 +82,11 @@ print("Converted to Int4 successfully.")
 - [x] replace this problematic validation with real valuation we use to eval model because this one is problematic
     - [x] save this runs in diffrent wandb project
     - [x] do not use judge in validation to reduce cost
-- [ ] after training store table of last hidden state => next correct token
+- [ ] after training store table of last hidden state => next correct token (qwen 2.5 coder 3B + 0.5B)
+    - [ ] fill the table only where there is strong miss match between model next token prediction and the correct next token
+    - [ ] run the test first in python inference engine (slower but just for test) build the FIM prompt same as loadValid() HEAD + prefix + [SUF] + suffix + [MID] + middle so hidden states match llama.cpp later
+    - [ ] table from training data set, tune ratio on testcorpus, final numbers on pinned 440 holes (do not pick ratio on the 440 and report same 440)
+    - [ ] sweep fixed ratios first no adapter, rank by sim/judge not em, if we see uplift then decide if adapter makes sense
+    - [ ] if uplift then patch llama.cpp to expose last hidden state and mix there for comparable numbers with results/ornith_vs_nemotron_ALL.csv
+    - [ ] adapter (if needed) should decide mix ratio from h, neighbor distance and model entropy, train it on held out data with model and table frozen, include all positions not just miss matches so it learns to abstain
     - [ ] try first fine tuned ration if we can see improvement we should add small block that will decide the ration of the model prediction and table value
