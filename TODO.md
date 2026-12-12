@@ -76,6 +76,9 @@ print("Converted to Int4 successfully.")
 ```
 
 - [ ] prune model embedding based on distribution.json the tokes that are not used will be discarded
+- [x] rerun 0.5B and 1.5B with the saveBest fix: it keyed on rv_em, which is 0.00% on all 65 holes, so "new best val -0.0000" fired once and *-best is a copy of the first eval, not the best. Now keys on rv_sim; 3B r4 is the first run with a trustworthy -best
+    - [x] 0.5B r5: final EM 11.14 / judge 2.99, -best EM 11.82 / judge 3.00 (r4 was 9.77) => fix confirmed, -best > final like rv_sim said
+    - [x] 1.5B r3: final EM 14.77 / judge 4.03, -best EM 15.00 / judge 4.16 vs r2 15.45 => within noise, rv_sim last-quarter means are 0.5921 (r2) vs 0.5898 (r3); both plateaued, so a third 1.5B run is not worth it
 - [x] replace this problematic validation with real valuation we use to eval model because this one is problematic
     - [x] save this runs in diffrent wandb project
     - [x] do not use judge in validation to reduce cost

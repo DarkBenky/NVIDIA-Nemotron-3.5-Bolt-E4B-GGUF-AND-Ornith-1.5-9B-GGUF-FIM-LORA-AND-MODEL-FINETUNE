@@ -442,7 +442,9 @@ def train(profile):
             if (step + 1) % VAL_EVERY == 0:
                 if realVal:
                     v = benchValidStep(benchHoles)
-                    lastVal = -v["rv_em"]   # lower is better, so saveBest tracks the best EM
+                    # rv_em is 0.00% on all 65 holes for small models, so it never distinguishes
+                    # evals; rv_sim is the usable signal. lower is better for saveBest.
+                    lastVal = -v["rv_sim"]
                     rvWb.log(v, step=stepBase + step + 1)
                     print(f"  real val em {v['rv_em']:.2f}%, sim {v['rv_sim']:.4f}")
                 else:
